@@ -1,0 +1,102 @@
+/* ================================================================
+   BRUTALSTACK — Brutalist Design System Tokens
+   Black/white minimalism: no gradients, no rounded corners, hard shadows
+   ================================================================ */
+
+:root {
+  /* Colors */
+  --color-bg: #ffffff;
+  --color-fg: #000000;
+  --color-grey-1: #e5e5e5;
+  --color-grey-2: #999999;
+  --color-grey-3: #555555;
+  --color-accent: #ff2b2b;     /* RESERVED: blocked/evicted/error/rejected ONLY */
+  --color-success: #000000;    /* success = black (dominant, not green) */
+
+  /* Borders */
+  --border-width: 3px;
+  --border: var(--border-width) solid var(--color-fg);
+  --border-thin: 1px solid var(--color-fg);
+  --radius: 0px;               /* NO rounded corners, EVER */
+
+  /* Shadows */
+  --shadow: 6px 6px 0 var(--color-fg);
+  --shadow-sm: 3px 3px 0 var(--color-fg);
+  --shadow-inset: inset 2px 2px 0 var(--color-fg);
+
+  /* Typography */
+  --font-mono: 'JetBrains Mono', 'IBM Plex Mono', ui-monospace, monospace;
+  --font-size-base: 15px;
+  --font-size-sm: 13px;
+  --font-size-xs: 11px;
+  --font-size-lg: 18px;
+  --font-size-xl: 24px;
+  --font-size-xxl: 32px;
+
+  /* Spacing (multiples of 8px) */
+  --sp-1: 8px;
+  --sp-2: 16px;
+  --sp-3: 24px;
+  --sp-4: 32px;
+  --sp-5: 40px;
+  --sp-6: 48px;
+
+  /* Transitions — snappy, not soft */
+  --transition: 80ms step-end;
+  --transition-fast: 50ms linear;
+}
+
+/* ── Global Reset ─────────────────────────────────────────────── */
+*, *::before, *::after {
+  box-sizing: border-box;
+  margin: 0;
+  padding: 0;
+}
+
+html, body, #root {
+  height: 100%;
+  width: 100%;
+  overflow: hidden;
+}
+
+body {
+  background: var(--color-bg);
+  color: var(--color-fg);
+  font-family: var(--font-mono);
+  font-size: var(--font-size-base);
+  line-height: 1.5;
+  -webkit-font-smoothing: antialiased;
+}
+
+/* ── Scrollbars ───────────────────────────────────────────────── */
+::-webkit-scrollbar { width: 8px; height: 8px; }
+::-webkit-scrollbar-track { background: var(--color-grey-1); }
+::-webkit-scrollbar-thumb { background: var(--color-fg); }
+
+/* ── Utility classes ──────────────────────────────────────────── */
+.mono { font-family: var(--font-mono); }
+.text-sm { font-size: var(--font-size-sm); }
+.text-xs { font-size: var(--font-size-xs); }
+.text-grey { color: var(--color-grey-2); }
+.text-accent { color: var(--color-accent); }
+.uppercase { text-transform: uppercase; }
+.bold { font-weight: 700; }
+
+/* ── ReactFlow override — force brutalist style ───────────────── */
+.react-flow__node {
+  border-radius: 0 !important;
+  font-family: var(--font-mono) !important;
+}
+.react-flow__edge-path {
+  stroke: var(--color-fg) !important;
+  stroke-width: 2px !important;
+}
+.react-flow__controls {
+  border: var(--border) !important;
+  box-shadow: var(--shadow-sm) !important;
+  border-radius: 0 !important;
+}
+.react-flow__controls-button {
+  border-radius: 0 !important;
+  border-bottom: var(--border-thin) !important;
+}

@@ -1,0 +1,386 @@
+DESIGN DOC — BRUTALSTACK
+Technical Architecture & Implementation Spec
+=================================================================
+
+Companion to PRD.txt. Read that first for scope/intent. This doc is
+the "how" — hand it straight to the build agent alongside the PRD.
+
+
+1. HIGH-LEVEL ARCHITECTURE
+----------------------------
+
+  [ React + Vite client ]
+          |  REST (fetch) + WebSocket (events)
+          v
+  [ API Gateway layer ]  -- Auth (JWT) -> Rate Limiter -> Reverse Proxy router
+          |
+          v
+  [ Module services, all in-process, same Node runtime ]
+     - bloom       (bloom filter engine)
+     - cache       (LRU / LFU / TTL engines)
+     - lazyload    (paginated dataset service)
+     - shard       (consistent hashing ring)
+     - ratelimit   (token bucket / sliding window — also reused by gateway)
+     - lb          (load balancer + mock workers)
+     - index       (inverted index engine)
+     - queue       (pub/sub broker)
+          |
+          v
+  [ In-memory data structures only — no external DB/broker/cache ]
+
+Everything runs as ONE Node process (single `npm run dev` at repo root
+spins up server + client concurrently). This keeps the "simulation"
+honest — no fake distributed infra, but every algorithm underneath is
+a genuine implementation operating on genuine data.
+
+
+2. MONOREPO STRUCTURE
+------------------------
+brutalstack/
+├── package.json                 (npm workspaces root, concurrently dev script)
+├── shared/
+│   └── src/
+│       └── types.ts             (shared DTOs & WS event types for all modules)
+├── server/
+│   ├── package.json
+│   └── src/
+│       ├── index.ts              (Fastify app bootstrap, WS server attach)
+│       ├── gateway/
+│       │   ├── auth.ts           (JWT issue/verify middleware)
+│       │   ├── proxyRouter.ts    (path-based routing table + forwarding)
+│       │   └── pipeline.ts       (composes auth -> rateLimit -> route)
+│       ├── modules/
+│       │   ├── bloom/
+│       │   │   ├── bloomFilter.ts      (core bit-array + hash funcs)
+│       │   │   ├── hashFns.ts          (fnv1a, djb2, murmur-lite — hand-rolled)
+│       │   │   └── routes.ts
+│       │   ├── cache/
+│       │   │   ├── lru.ts
+│       │   │   ├── lfu.ts
+│       │   │   ├── ttl.ts
+│       │   │   └── routes.ts
+│       │   ├── lazyload/
+│       │   │   ├── dataset.ts
+│       │   │   └── routes.ts
+│       │   ├── shard/
+│       │   │   ├── consistentHashRing.ts
+│       │   │   ├── naiveModHash.ts
+│       │   │   └── routes.ts
+│       │   ├── ratelimit/
+│       │   │   ├── tokenBucket.ts
+│       │   │   ├── slidingWindowLog.ts
+│       │   │   └── routes.ts
+│       │   ├── lb/
+│       │   │   ├── strategies.ts       (roundRobin, weightedRR, leastConn)
+│       │   │   ├── worker.ts           (mock backend worker w/ random latency)
+│       │   │   ├── healthCheck.ts
+│       │   │   └── routes.ts
+│       │   ├── index/
+│       │   │   ├── invertedIndex.ts
+│       │   │   ├── tokenizer.ts
+│       │   │   ├── corpus.ts           (synthetic doc set, generated at boot)
+│       │   │   └── routes.ts
+│       │   └── queue/
+│       │       ├── broker.ts           (topics, logs, consumer groups)
+│       │       ├── snapshot.ts         (optional JSON persistence)
+│       │       └── routes.ts
+│       └── ws/
+│           └── eventBus.ts       (typed pub/sub for pushing state-change
+│                                   events to subscribed frontend sockets)
+├── client/
+│   ├── package.json
+│   ├── vite.config.ts
+│   └── src/
+│       ├── main.tsx
+│       ├── App.tsx                (module nav / dashboard shell)
+│       ├── design/
+│       │   ├── tokens.css         (brutalist design tokens — see §5)
+│       │   └── primitives.tsx     (Panel, Button, Badge, Grid — shared brutalist components)
+│       ├── ws/
+│       │   └── useModuleSocket.ts (hook: subscribe to a module's event stream)
+│       └── modules/
+│           ├── bloom/BloomLab.tsx          (★ most detailed view)
+│           ├── cache/CacheLab.tsx
+│           ├── lazyload/LazyLoadDemo.tsx
+│           ├── shard/ShardSimulator.tsx
+│           ├── ratelimit/RateLimiterView.tsx
+│           ├── lb/LoadBalancerView.tsx
+│           ├── gateway/GatewayPipelineView.tsx  (also visualizes reverse proxy, §6.7/6.8 combined)
+│           ├── index/IndexSearchView.tsx
+│           └── queue/QueueView.tsx
+└── ANTIGRAVITY_PROMPT.txt / PRD.txt / DESIGN_DOC.txt  (docs, repo root)
+
+
+3. ALGORITHM NOTES (be precise, these are the "real" part)
+-------------------------------------------------------------
+
+3.1 Bloom filter
+- Bit array: Uint8Array sized to m bits (packed, not one-byte-per-bit —
+  do it properly: index math with >> 3 and & 7).
+- k independent index generators via double hashing:
+    index_i(item) = (h1(item) + i * h2(item)) mod m,  for i in [0, k)
+  where h1/h2 are two different hand-rolled string hash functions
+  (e.g. fnv1a and djb2). This is the standard Kirsch-Mitzenmacher
+  trick — real, not a shortcut; document it as such in code comments.
+- Optimal params given n (expected inserts) and target false-positive
+  rate p:
+    m = ceil(-(n * ln(p)) / (ln(2)^2))
+    k = round((m / n) * ln(2))
+- Theoretical FP estimate at current fill:
+    (1 - e^(-k*n/m))^k
+- Empirical FP measurement: after every insert batch, fire N
+  known-not-inserted random probe keys through `mightContain`, count
+  true positives (false positives) / N -> compare to theoretical line
+  on a small chart.
+
+3.2 LRU cache
+- HashMap<key, Node> + intrusive doubly linked list (head=MRU,
+  tail=LRU). get() moves node to head. set() evicts tail on
+  over-capacity. All O(1).
+
+3.3 LFU cache
+- HashMap<key, {value, freq}> + HashMap<freq, DoublyLinkedList<key>>
+  + track minFreq. On access, freq++, move key to new freq bucket.
+  Evict from minFreq bucket's tail. Classic O(1) LFU.
+
+3.4 TTL cache
+- HashMap<key, {value, expiresAt}>. Lazy expiration: on get(), check
+  expiresAt and evict if past. Active expiration: a setInterval sweep
+  (e.g. every 1s) that scans and evicts expired keys proactively,
+  emitting a "sweep" WS event the UI can render as a visible tick.
+
+3.5 Consistent hashing (sharding)
+- Ring = sorted array (or balanced structure) of {hashValue, shardId}
+  for VIRTUAL_NODES_PER_SHARD (e.g. 100) virtual points per physical
+  shard, hashValue via fnv1a on `${shardId}#${vnodeIndex}`.
+- Lookup: hash the key, binary-search the ring for the first vnode
+  hashValue >= key hash (wrap to first if none, i.e. ring closure).
+- Add/remove shard: insert/remove its vnodes, recompute which keys'
+  nearest-clockwise-vnode changed -> that's the "moved keys" set to
+  visualize (should be a small fraction of total keys, contrast this
+  against naive `hash(key) % N` which remaps a huge fraction whenever
+  N changes — compute both and show the delta count side by side).
+
+3.6 Rate limiting
+- Token bucket: capacity, refillRatePerSec, tokens (float), lastRefillTs.
+  On request: refill = elapsed * refillRatePerSec; tokens = min(capacity,
+  tokens+refill); if tokens >= 1, tokens -= 1, admit; else reject.
+- Sliding window log: per-client deque of request timestamps; on
+  request, drop timestamps older than windowSizeMs, if
+  len(deque) < limit, push now and admit, else reject.
+
+3.7 Load balancing
+- Round robin: simple index cursor mod N.
+- Weighted round robin: expand into a weighted cursor sequence (e.g.
+  smooth weighted round robin algorithm) — real algorithm, not
+  literal duplication tricks that break under changing weights.
+- Least connections: maintain a live inFlight counter per worker,
+  incremented on dispatch, decremented on completion (workers have
+  randomized latency via setTimeout so this is genuinely dynamic).
+- Health check: a periodic ping (every ~2s) to each worker; a "kill
+  worker" toggle makes a worker fail pings N times before being marked
+  unhealthy and excluded from routing until it recovers.
+
+3.8 Reverse proxy + API gateway
+- proxyRouter: array of {matcher (path prefix or regex), target
+  module handler}, first-match-wins, actually used to dispatch (not
+  just displayed).
+- Gateway pipeline order per request: verify JWT (skip only for
+  /auth/login) -> rate limit check (token bucket keyed by
+  client/session id) -> proxy route match -> forward to module
+  handler. Each stage emits a WS event with pass/fail + reason so the
+  UI can render the literal pipeline trace.
+
+3.9 Inverted index
+- Tokenizer: lowercase, strip punctuation, split on whitespace, basic
+  stopword removal.
+- Index: Map<term, Array<{docId, termFreq}>> (postings list).
+- Boolean query: AND = intersect postings' docId sets, OR = union.
+- Scoring (simple): tf * idf where idf = log(totalDocs / docsContainingTerm).
+- "No index" comparison mode: linear scan every doc's tokens per
+  query at request time, time both paths with process.hrtime and
+  report actual measured microseconds/ms for each, not fabricated.
+
+3.10 Message queue
+- Topic = { log: Message[], consumerGroups: Map<groupId, {offset}> }.
+- publish(topic, payload) -> appends {offset: log.length, payload,
+  ts} to log, broadcasts to subscribed consumer sockets for groups
+  behind the new tail.
+- Consumer WS protocol: client sends {type: 'subscribe', topic,
+  groupId}; server streams messages from group's current offset;
+  client sends {type: 'ack', topic, groupId, offset} which advances
+  the group's committed offset (server only advances if ack offset >=
+  current, i.e. no rollback from stale acks).
+- Optional snapshot.ts: on interval or graceful shutdown, dump
+  {topics} to a local JSON file in a gitignored /data folder; load on
+  boot if present. Not required for v1 — stub is fine if time-boxed.
+
+
+4. API / EVENT CONTRACTS (representative, agent may extend)
+----------------------------------------------------------------
+REST (all behind gateway prefix /api/*):
+  POST /api/auth/login                 -> { token }
+  POST /api/bloom/insert                { key }
+  GET  /api/bloom/check?key=            -> { possiblyPresent, bitsChecked[] }
+  POST /api/bloom/configure             { m, k } | { n, targetFpRate } (auto-derive m,k)
+  GET  /api/bloom/stats                 -> { fillRatio, theoreticalFp, empiricalFp }
+  POST /api/cache/:type/get             { key }      (type = lru|lfu|ttl)
+  POST /api/cache/:type/set             { key, value, ttlMs? }
+  POST /api/cache/:type/replay          { pattern: 'zipfian', n }
+  GET  /api/lazyload/page?cursor=&mode=lazy|eager
+  POST /api/shard/lookup                { key }
+  POST /api/shard/addNode | removeNode  { shardId }
+  POST /api/ratelimit/hit               { clientId }
+  POST /api/ratelimit/configure         { algo, params }
+  POST /api/lb/request                  { }             -> routes to a worker
+  POST /api/lb/configure                { strategy }
+  POST /api/lb/killWorker | reviveWorker { workerId }
+  GET  /api/index/search?q=&mode=index|scan
+  POST /api/queue/:topic/publish        { payload }
+  (queue subscribe/ack happens over WS, not REST)
+
+WebSocket channels (client subscribes per active module view):
+  /ws/bloom      -> { type: 'bitSet', index, hashFn } | { type: 'checkTrace', bits[] } | { type: 'stats', ... }
+  /ws/cache      -> { type: 'evict'|'hit'|'miss'|'sweep', cacheType, key }
+  /ws/shard      -> { type: 'remap', movedKeys[], naiveMovedCount, consistentMovedCount }
+  /ws/ratelimit  -> { type: 'admit'|'reject', ts, tokensRemaining? }
+  /ws/lb         -> { type: 'dispatch', workerId, inFlight } | { type: 'healthChange', workerId, healthy }
+  /ws/gateway    -> { type: 'stage', stage: 'auth'|'rateLimit'|'route', pass: boolean, reason? }
+  /ws/index      -> { type: 'queryTrace', term, postingsSize, tookMs, mode }
+  /ws/queue      -> { type: 'publish'|'consume'|'ack', topic, groupId, offset }
+
+Shared TS types for every one of the above live in /shared/src/types.ts
+so client and server import the same event shapes — no `any`.
+
+
+5. VISUALIZATION CATALOG — required diagram type per module
+-----------------------------------------------------------------
+This is the part that makes the app feel like real internals instead
+of a slideshow. Every module below has a NATURAL diagram shape — use
+that shape, not a generic chart. Two library recommendations cover
+almost everything; use hand-rolled SVG only for the few bespoke atoms
+(bit grid, gauge) that don't fit either library well:
+
+  - `reactflow` (npm: reactflow) — for anything that's fundamentally
+    nodes + edges with an active/highlighted path: the gateway
+    pipeline, reverse-proxy routing table, load-balancer dispatch,
+    leader-election message passing. Override its default node/edge
+    renderers with the brutalist primitives (Panel/Cell/Badge from
+    §9) — square nodes, thick black borders, hard shadows, NOT
+    reactflow's default rounded/soft-shadow look. Animate the active
+    edge/node via its built-in `animated` edge prop or a CSS class
+    toggle driven by the WS event.
+  - `d3-hierarchy` (npm: d3-hierarchy, just the layout functions —
+    d3.tree() / d3.hierarchy(), no need for the rest of d3) — for
+    anything tree-shaped: trie, B-Tree, Merkle tree. Use it purely for
+    layout (x/y positions), render the actual nodes/edges as your own
+    brutalist SVG rects/lines, not d3's default circle/line styling.
+  - Hand-rolled SVG/CSS grid — for the bloom filter bit array, cache
+    slot rows, consistent-hashing ring, rate-limiter gauge, and any
+    strip-chart/timeline. These are simple enough that a dependency
+    would be overkill, and full control matches the brutalist spec
+    better than a charting library's defaults.
+
+  Module                  | Diagram type                | Real event driving the animation
+  -------------------------|------------------------------|-----------------------------------------------
+  Bloom Filter (6.1)       | Bit-array grid (hand-rolled) | bitSet event -> flash exact bit(s); checkTrace -> highlight bits read in sequence
+  Cache Lab (6.2)          | Ordered slot list/grid       | evict (red slide-out) / hit (green pulse) / miss / sweep tick
+  Lazy Loading (6.3)       | Timestamped fetch waterfall  | each on-demand page fetch appends a row with real timing
+  Sharding (6.4)           | Circular ring diagram        | remap event -> arc/arrow from key to landing shard; add/remove node -> moved-keys highlight
+  Rate Limiter (6.5)       | Gauge + time-series strip    | admit/reject ticks colored green/red; bucket-fill gauge tracks real token count
+  Load Balancer (6.6)      | Node-link (reactflow)        | dispatch -> pulse edge into worker node; healthChange -> node greys out/lights up
+  Reverse Proxy (6.7)      | Node-link flowchart (reactflow)| request path -> highlighted matched-rule edge -> target node
+  API Gateway + Auth (6.8) | Horizontal pipeline flowchart (reactflow)| stage event -> that stage's node glows pass(black)/fail(red), flow stops visibly at a failed stage
+  Indexing (6.9)           | Postings-list table + (if 7.3 built) B-Tree (d3-hierarchy)| queryTrace -> highlight matched postings; B-Tree insert -> real node split animation
+  Message Queue (6.10)     | Horizontal log strip + consumer cursors | publish -> new box appends to strip; consume/ack -> cursor marker slides to new offset
+  Circuit Breaker (7.1)    | 3-state state-machine diagram (reactflow, self-loops)| stage/trip events move the highlighted "current state" node, transition edges label the trigger (e.g. "5 failures")
+  Trie (7.2)               | Tree diagram (d3-hierarchy)  | typing a prefix highlights the live root-to-node path as it's walked
+  B-Tree (7.3)             | Tree diagram (d3-hierarchy)  | insert -> real split animation when a node overflows
+  Merkle Tree (7.4)        | Binary tree diagram (d3-hierarchy)| corrupt-leaf -> recomputed-hash path highlighted bottom-up to a mismatched root
+  Quorum N/W/R (7.9)       | Small node-link (reactflow)  | write/read events show which of the N replica nodes were actually touched, W/R counts live
+  Leader Election (7.10)   | Sequence/message diagram (reactflow, ordered swimlanes)| challenge/response messages drawn as timed arrows between worker nodes
+
+  General rules for every diagram:
+  - The current/active element (node, edge, bit, cursor, state) must
+    always be visually distinguishable at a glance — don't rely on
+    color alone, also use weight/fill (brutalism gives you strong
+    contrast for free, use it).
+  - Prefer showing the ENTIRE structure at once (whole ring, whole
+    tree, whole pipeline) with the active part highlighted, over
+    paginating/hiding parts of it — the point is seeing the real
+    internals, not a curated slice.
+  - Every diagram needs a small persistent legend (Panel in a corner)
+    explaining what each color/weight means, styled with the same
+    brutalist primitives as everything else.
+
+
+6. VISUAL DESIGN SYSTEM — BRUTALIST BLACK/WHITE
+---------------------------------------------------
+Tokens (client/src/design/tokens.css):
+  --color-bg: #ffffff
+  --color-fg: #000000
+  --color-grey-1: #e5e5e5     (panel fill / disabled states)
+  --color-grey-2: #999999     (secondary text)
+  --color-accent: #ff2b2b     (RESERVED: blocked / evicted / error / rejected only)
+  --border-width: 3px
+  --border-style: solid var(--color-fg)
+  --shadow-offset: 6px 6px 0 var(--color-fg)   (hard shadow, no blur)
+  --radius: 0px                                 (no rounded corners, ever)
+  --font-mono: 'JetBrains Mono', 'IBM Plex Mono', ui-monospace, monospace
+  --font-size-base: 15px
+  --spacing-unit: 8px  (all spacing in multiples of this)
+
+Primitives (client/src/design/primitives.tsx):
+  <Panel>     border + hard shadow container, optional title bar (block
+              black background, white monospace uppercase label).
+  <Grid>      CSS grid wrapper enforcing consistent gutters.
+  <Badge>     small square (not pill) status tag — black/white by
+              default, red fill only for error/blocked/evicted states.
+  <Button>    solid black bg / white text, 2px black border, no
+              hover-fade — hover inverts colors instantly (no transition
+              easing beyond ~80ms, keep it snappy/mechanical not soft).
+  <Cell>      1 unit square used for bit-array grids, ring nodes, cache
+              slots, worker boxes — the base visual atom reused across
+              every module so the whole app feels like one coherent
+              system, not 8 different UIs bolted together.
+
+Layout: left sidebar = module nav (list of the 9-10 modules as blocky
+nav items), main area = active module's Panel-based dashboard. Global
+top bar: app name in bold monospace caps, minimal.
+
+Motion: CSS transitions capped at ~120-150ms, no bounce/ease-in-out
+softness — snap in/out. Every animation must correspond to a real WS
+event (a bit flip, an eviction, a message ack) — never decorative-only
+motion.
+
+
+7. BUILD / RUN
+------------------
+Root package.json script: `npm run dev` -> concurrently runs
+`server` (ts-node / tsx watch) and `client` (vite dev server), client
+proxies /api and /ws to the server port during dev.
+No Docker, no external services, no .env secrets beyond a dev-only
+JWT signing secret (hardcoded constant is fine for this project,
+explicitly a non-goal to harden this).
+
+
+8. BUILD ORDER (recommended, for the agent's own planning)
+---------------------------------------------------------------
+1. Repo scaffold (workspaces, shared types, dev script) + brutalist
+   design primitives, INCLUDING the reactflow/d3-hierarchy wrapper
+   components from §5, done early so every module reuses them.
+2. Bloom filter module full-stack (main focus — gets the most time).
+3. Cache lab (LRU/LFU/TTL).
+4. Rate limiter.
+5. Load balancer + mock workers.
+6. Reverse proxy + API gateway + auth (composes rate limiter) — this
+   is the horizontal pipeline flowchart from §5, a good early test of
+   the reactflow brutalist node styling since later modules reuse it.
+7. Sharding simulator.
+8. Inverted index.
+9. Message queue.
+10. Lazy loading demo.
+11. Final pass: nav shell, cross-module visual consistency, README.
+12. (Optional, only if core 10 are fully done) Pick 2-3 stretch
+    extensions from PRD.txt section 7 and build those, reusing the
+    reactflow/d3-hierarchy diagram wrappers already built in step 1.

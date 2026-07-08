@@ -1,0 +1,88 @@
+ANTIGRAVITY GOAL — paste this whole block into the Goal feature
+=================================================================
+
+GOAL:
+Build "BrutalStack", a full-stack system design concepts simulator, by
+reading and following PRD.txt and DESIGN_DOC.txt in this repo's root
+as the complete, authoritative specification. Build it autonomously,
+end to end, without asking clarifying questions — every decision you'd
+need is already made in those two docs. Where something genuinely
+isn't covered, make the smallest reasonable decision consistent with
+the stated design philosophy (real working algorithms underneath,
+minimal black/white brutalist UI, no external broker/DB/auth
+dependencies) and keep moving.
+
+SCOPE:
+- Implement all 10 modules described in PRD.txt section 6, each with a
+  REAL backend implementation of its algorithm/data structure (bloom
+  filter, LRU/LFU/TTL caches, lazy loading, consistent-hash sharding,
+  rate limiting, load balancing, reverse proxy, API gateway + JWT auth,
+  inverted index, and a hand-rolled pub/sub message queue) — not
+  simulated/hardcoded outputs.
+- The Bloom Filter module is the main focus: give it the most
+  interaction depth and polish, per PRD.txt section 6.1.
+- Do NOT use Kafka, RabbitMQ, Redis, or any external broker/cache/DB.
+  Everything in-memory, in-process, hand-rolled per DESIGN_DOC.txt
+  section 3.
+- Follow the exact monorepo folder structure in DESIGN_DOC.txt section 2.
+- Follow the exact algorithm notes in DESIGN_DOC.txt section 3 (bloom
+  filter hashing scheme, cache eviction algorithms, consistent hashing
+  with virtual nodes, token bucket / sliding window rate limiting,
+  load balancer strategies, gateway pipeline order, inverted index
+  scoring, message queue offset/ack semantics).
+- Implement the REST + WebSocket contracts in DESIGN_DOC.txt section 4,
+  with shared TypeScript types in /shared so client and server never
+  drift out of sync.
+- Visual design must strictly follow the brutalist black/white design
+  system in DESIGN_DOC.txt section 5: hard shadows, thick black
+  borders, monospace type, no rounded corners, no gradients, red
+  reserved only for blocked/error/evicted states. Build the shared
+  primitives (Panel, Grid, Badge, Button, Cell) FIRST and reuse them
+  across every module so the whole app feels like one coherent system.
+- Every animation/visual state change in the UI must be driven by a
+  real WebSocket event reflecting an actual backend state change —
+  never decorative-only motion, never a fabricated number.
+- Use the exact diagram type specified per module in DESIGN_DOC.txt
+  section 5 (Visualization Catalog) — flowcharts and node-link
+  diagrams via `reactflow`, tree diagrams via `d3-hierarchy` layout
+  functions, everything else as bespoke brutalist SVG. Do not
+  substitute a generic bar/line chart for a module whose catalog
+  entry calls for a ring, tree, pipeline, or state-machine diagram.
+- After the 10 core modules meet the Definition of Done below, if
+  there's still time, pick 2-3 stretch extensions from PRD.txt
+  section 7 (e.g. Circuit Breaker, Trie, B-Tree, Merkle Tree) and
+  build those too, reusing the same diagram wrapper components.
+- Follow the build order suggested in DESIGN_DOC.txt section 8.
+
+TECH STACK (do not substitute):
+Node.js + TypeScript backend (Fastify or Express) with `ws` for
+WebSockets, no external DB/cache/broker. React + TypeScript + Vite
+frontend. npm workspaces monorepo. Single `npm run dev` at the repo
+root starts both server and client concurrently with no Docker and no
+required .env secrets.
+
+DEFINITION OF DONE:
+- `npm install && npm run dev` at repo root starts the whole app with
+  zero manual config.
+- All 10 modules are reachable from the app's nav, each renders a
+  live, working dashboard backed by the real implementation described
+  above (verify by actually exercising each module's core interaction,
+  e.g. inserting into the bloom filter and seeing real bits set,
+  killing a load-balancer worker and seeing real failover, publishing
+  to a queue topic and seeing a real consumer offset advance).
+- The bloom filter module is visibly the most detailed/interactive of
+  the set.
+- Every module's live diagram matches its assigned type in the
+  Visualization Catalog (ring, tree, pipeline flowchart, node-link,
+  state machine, etc.) — not a generic chart substituted in.
+- UI matches the brutalist black/white spec — no default
+  Bootstrap/Material look, no rounded corners, no soft shadows.
+- No references anywhere to Kafka/RabbitMQ/Redis or any hosted
+  service — everything self-contained.
+- Add a short root README.md summarizing what was built and how to
+  run it, once complete.
+
+Build it. Don't stop to ask questions — PRD.txt and DESIGN_DOC.txt in
+this repo have everything needed. Work through the modules in the
+recommended build order and keep going until the Definition of Done
+above is fully met.

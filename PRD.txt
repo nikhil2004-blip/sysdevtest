@@ -1,0 +1,335 @@
+PRD — BRUTALSTACK
+System Design Concepts Simulator (with real working internals)
+=================================================================
+
+1. ONE-LINE PITCH
+------------------
+A single web app where every classic system-design concept (caching,
+rate limiting, load balancing, reverse proxy, API gateway + auth,
+sharding, indexing, lazy loading, message queues, and — the centerpiece —
+bloom filters) is not just diagrammed but ACTUALLY RUNNING, with a
+live black-and-white brutalist dashboard that visualizes requests/data
+moving through the real backend logic in real time.
+
+This is a learning/demo/portfolio project. It is vibe-coded end-to-end
+by an AI agent (Antigravity) from this doc set. No hand-coding expected.
+
+
+2. GOALS
+--------
+- Every module must be a REAL implementation of the algorithm/data
+  structure (not a mocked animation with fake numbers behind it).
+- The UI must visually explain HOW the thing works while it works —
+  e.g. you flip a bit in the bloom filter's actual bit array and the
+  UI highlights that exact bit.
+- Bloom Filters is the flagship module — gets the most polish, most
+  interactions, most visual depth.
+- Ship a custom message queue (topics/pub-sub/consumer groups) built
+  from scratch — explicitly NOT Kafka, NOT RabbitMQ, NOT any broker
+  dependency. Pure in-process implementation.
+- Visual language: minimal black & white brutalism. Thick borders,
+  hard shadows, monospace type, no gradients, no rounded corners,
+  one optional accent color (red) reserved for "blocked / evicted /
+  error" states only.
+- Ship something that works end-to-end and is demoable in under 2
+  minutes per module.
+
+
+3. NON-GOALS (explicitly out of scope)
+---------------------------------------
+- No real distributed system (no multiple physical machines/containers).
+  Sharding, load balancing, replication etc. are simulated with
+  in-process "virtual nodes" — but the ROUTING LOGIC and DATA
+  STRUCTURES behind them are real, not scripted animations.
+- No Kafka, RabbitMQ, Redis, or any external broker/cache dependency.
+  Everything is hand-rolled in the backend.
+- No auth provider (Auth0/Clerk/Firebase) — gateway auth is a minimal
+  hand-rolled JWT issuer/verifier.
+- No persistence requirement beyond optional flat-file/JSON snapshotting
+  for the message queue (durability is a nice-to-have, not required).
+- No mobile app. Web only.
+- No multi-user accounts / production security hardening. This is a
+  learning simulator, not a product.
+
+
+4. USERS
+--------
+- Primary: the builder themself, using it as a reference/demo tool and
+  a portfolio piece to show understanding of system design fundamentals.
+- Secondary: anyone learning system design who wants to poke at live
+  internals instead of reading a static blog post.
+
+
+5. TECH STACK (fixed — do not deviate)
+---------------------------------------
+Backend:  Node.js + TypeScript, Fastify (or Express), ws (WebSocket),
+          zero external DB — all in-memory data structures, written
+          from scratch (no npm packages that implement the core
+          algorithms themselves; libraries for plumbing only, e.g.
+          jsonwebtoken for the gateway auth, ws for sockets).
+Frontend: React + TypeScript + Vite, plain CSS or CSS-in-JS with a
+          small custom "brutalist" design system (see DESIGN_DOC.txt
+          for exact tokens). No Tailwind default theme — brutalism
+          needs deliberate, un-templated styling.
+Realtime: WebSocket channel per module streaming state-change events
+          the frontend animates.
+Repo:     single monorepo, npm workspaces: /server, /client, /shared
+          (shared TS types for events/DTOs).
+
+
+6. MODULES (functional requirements)
+-------------------------------------
+
+6.1 BLOOM FILTER LAB  ★ MAIN FOCUS ★
+- Real bit-array-backed bloom filter, configurable size (m),
+  configurable hash count (k), configurable expected items (n).
+- Multiple independent hash functions (implement at least 3, e.g.
+  murmur-ish, fnv1a, djb2 — hand-rolled, no crypto lib) combined via
+  double hashing (h1 + i*h2) to derive k indices.
+- UI shows the literal bit array as a grid (0/1 cells). Adding an
+  item lights up exactly the k bits it set, with a short animation
+  per hash function showing "hash A -> index 37", "hash B -> index 812" etc.
+- "Check membership" flow: shows each of the k bits being read, and
+  the verdict ("possibly present" / "definitely absent") with the
+  real reasoning (all k bits are visualized as checked).
+- Live false-positive-rate readout, computed from the REAL formula
+  (1 - e^(-kn/m))^k using the filter's actual current n, alongside an
+  empirically-measured FP rate from a background sampling routine
+  (fire N known-absent random keys through it and report the measured
+  rate vs the theoretical one, side by side).
+- "Optimal k/m calculator" widget: given desired n and target FP rate,
+  compute optimal m and k and let user "apply" it to reset the filter.
+- Comparison mode: run the same input set through two filters with
+  different m/k side-by-side to show the tradeoff visually.
+- Real practical use-case demo: a mini "username availability checker"
+  or "URL-already-crawled checker" that's actually backed by the
+  bloom filter, so the person sees a real applied use, not just a toy.
+
+6.2 CACHING LAB (LRU, LFU, TTL)
+- Three real cache implementations sharing one interface: get/set/evict.
+  - LRU: doubly linked list + hashmap, O(1) get/set.
+  - LFU: frequency buckets, O(1) get/set (standard LFU-freq-list design).
+  - TTL: expiry timestamps + lazy + active expiration sweep (background
+    interval actually removing expired keys, visible in UI as a
+    "sweeper tick").
+- UI: each cache rendered as an ordered list of slots. Inserting an
+  item that causes an eviction visually shows the evicted key sliding
+  out in red. Hits pulse green, misses pulse grey.
+- Configurable capacity per cache. Live hit/miss ratio counter.
+- A shared "traffic generator" (button: replay a Zipfian-distributed
+  key access pattern) drives all three caches simultaneously so their
+  eviction behavior can be compared side by side on identical input.
+
+6.3 LAZY LOADING DEMO
+- A backend "big dataset" endpoint (e.g. 5,000 synthetic records) that
+  only computes/serializes a page at a time.
+- Frontend list that fetches on scroll/intersection, shows a real
+  network waterfall (timestamped fetch log) proving pages are loaded
+  on demand, not all up front.
+- Toggle "eager mode" vs "lazy mode" to visually contrast load time
+  and payload size in a small stats panel.
+
+6.4 SHARDING SIMULATOR
+- Real consistent-hashing ring implementation (hash space, virtual
+  nodes per physical shard for balance).
+- UI: circular ring diagram, shard nodes placed on it, keys placed on
+  the ring and an arrow shows which shard they land in (clockwise
+  lookup — actually computed, not hardcoded).
+- "Add shard" / "remove shard" buttons that show live re-distribution:
+  which keys moved, highlighted, with a live "% of keys remapped"
+  counter (should be close to 1/N for consistent hashing — display
+  this as proof it's working correctly vs naive mod-N hashing).
+- A toggle to compare against naive `hash(key) % N` sharding side by
+  side, so the person can SEE consistent hashing move far fewer keys
+  on node add/remove.
+
+6.5 RATE LIMITER
+- Real implementations: Token Bucket and Sliding Window Log, selectable.
+- UI: a live strip-chart of incoming request timestamps, colored green
+  (admitted) or red (blocked), plus a bucket-fill gauge for token
+  bucket mode showing the actual token count draining/refilling.
+- Adjustable rate/burst params live, with immediate visual effect.
+- "Hammer it" button that fires a burst of synthetic requests to
+  demonstrate throttling in real time.
+
+6.6 LOAD BALANCER
+- Real routing logic: Round Robin, Weighted Round Robin, Least
+  Connections — selectable strategies, actually deciding which of N
+  mock backend workers handles each simulated request.
+- Mock backend "workers" are real (tiny) async handlers with randomized
+  variable latency, so Least Connections has genuine in-flight counts
+  to react to (not scripted).
+- UI: N worker boxes, each lighting up + showing a live in-flight
+  request counter as traffic is routed to it. A "kill worker" button
+  to show real failover/re-routing around a downed node (health check
+  loop that actually pings and marks nodes unhealthy).
+
+6.7 REVERSE PROXY
+- A real lightweight reverse proxy layer in the backend that inspects
+  incoming request paths/headers and forwards to the correct internal
+  mock service (e.g. /api/cache/* -> caching module, /api/queue/* ->
+  queue module), rewriting paths/headers as needed.
+- UI: request path in -> matched rule -> forwarded target, shown as a
+  literal trace (not decorative) using the actual matched routing
+  table entries from the backend.
+
+6.8 API GATEWAY + AUTH
+- Single gateway entry point in front of all module APIs that composes:
+  reverse-proxy routing (6.7) + rate limiting (6.5) + JWT auth check,
+  in that real middleware order.
+- Minimal hand-rolled JWT issuer (login endpoint mints a token, no
+  external auth provider) + verifier middleware. Invalid/expired/missing
+  token -> real 401, shown in the UI request trace.
+- UI: a pipeline diagram showing each request passing through
+  Auth -> Rate Limit -> Route -> Handler, with each stage highlighting
+  pass/fail in real time as requests are sent (including deliberately
+  sending bad tokens or exceeding rate limits to show a stage reject
+  the request and the pipeline stopping there, visually, at that stage).
+
+6.9 INDEXING
+- A real inverted index built over a small synthetic text corpus
+  (a few hundred short documents) — tokenize, build term -> postings
+  list, support boolean AND/OR search + basic scoring (TF or simple
+  BM25-lite) for ranking.
+- UI: type a query, see it tokenized live, see the postings lists for
+  each term actually retrieved and intersected/unioned, then ranked
+  results with score shown.
+- Toggle "no index" vs "with index" mode that runs a full linear scan
+  vs the inverted-index lookup on the same query and shows a real
+  measured latency comparison (not a fabricated number).
+
+6.10 MESSAGE QUEUE (custom, not Kafka/RabbitMQ)
+- Hand-rolled in-process pub/sub broker:
+  - Topics, each with an append-only in-memory log (array of
+    messages with offsets).
+  - Multiple named consumer groups per topic, each tracking its own
+    committed offset (so different groups can read independently,
+    at-least-once semantics).
+  - Producers publish via REST/WebSocket; consumers subscribe via
+    WebSocket and receive pushed messages, sending back an explicit
+    ack that advances their group's offset.
+  - Optional: simple at-rest snapshot to a JSON file so the log
+    survives a server restart (nice-to-have, not required for v1).
+- UI: topic shown as a horizontal log strip of message boxes; each
+  consumer group shown as a marker/cursor sitting at its offset on
+  that strip, visibly advancing as it consumes+acks. A "produce
+  burst" button and a "slow consumer" toggle to visually demonstrate
+  lag building up between a fast producer and a slow consumer group.
+
+
+7. STRETCH / GOOD-TO-EXPLORE EXTENSIONS (optional, phase 2 —
+   only after all 10 core modules meet their Definition of Done)
+------------------------------------------------------------------
+Not required for v1, but these are natural, high-payoff extensions of
+concepts you already touched, and a couple of them tie directly back
+into the bloom filter / message queue you're already building instead
+of being bolted-on extras. Pick 2-3 that sound fun — they're
+independent of each other and of the core 10, so any subset is safe.
+
+7.1 Circuit Breaker (resilience pattern)
+- Wrap the Load Balancer's calls to each worker (6.6) in a real
+  circuit breaker state machine: Closed -> (failure threshold
+  exceeded) -> Open -> (cooldown elapses) -> Half-Open -> (test
+  request succeeds -> Closed / fails -> Open again).
+- Trip logic driven off actual failure/timeout counts from the LB's
+  mock worker calls — no scripted state changes.
+- Best single "state machine flowchart" candidate in the whole
+  project — three states, labeled transition triggers, current state
+  glowing. See DESIGN_DOC.txt Visualization Catalog.
+
+7.2 Trie (prefix tree) — autocomplete
+- A real trie built over a word list, powering a live typeahead box.
+- Pairs naturally with Indexing (6.9) as a second, contrasting
+  tree-shaped structure next to the flat inverted-index view.
+
+7.3 B-Tree / B+Tree visualization
+- A real small-order (e.g. order 4) B-Tree for the Indexing module —
+  insert keys and watch actual node splits/merges as a proper tree
+  diagram, distinct from the inverted index's postings-list view.
+
+7.4 Merkle Tree — integrity checking
+- A Merkle tree over the message queue's log (or a cache's key set),
+  with a "corrupt a leaf" button that shows the recomputed hash path
+  bubbling up to a mismatched root. Ties two existing modules
+  together with one genuinely good binary-tree diagram instead of
+  adding an unrelated new one.
+
+7.5 Cache stampede / thundering herd protection
+- "Request coalescing" mode in Cache Lab (6.2): fire 50 concurrent
+  misses on the same key, show single-flight de-duplication (only 1
+  real backend fetch happens, 49 requests wait on it) side by side
+  with the naive/unprotected 50-fetch stampede.
+
+7.6 Write policies for caching (write-through / write-back / write-around)
+- Real extension to 6.2: toggle write policy, show live whether/when
+  a write actually propagates to a mock backing store vs staying
+  dirty in cache only.
+
+7.7 Idempotency + dedup in the message queue, via bloom filter
+- Nice full-circle tie-in to the main-focus module: use a bloom
+  filter as the producer-side "have I already published this message
+  id" dedup check before appending to the topic log. Reuses 6.1's
+  real engine instead of adding a new one.
+
+7.8 Backpressure signal
+- Extend the queue's slow-consumer demo (6.10): once a consumer
+  group's lag crosses a threshold, the broker emits a real
+  backpressure event the mock producer actually responds to
+  (throttles its publish rate) — closes the loop instead of showing
+  lag grow forever.
+
+7.9 Quorum reads/writes (N/W/R) on a toy replicated key-value store
+- A tiny 3-5 "replica" in-memory store where writes go to W replicas
+  and reads to R replicas; dial N/W/R live and watch real consistency
+  violations (stale reads) appear when W+R <= N. A concrete, tangible
+  way to demonstrate the CAP tradeoff instead of an abstract one.
+
+7.10 Leader election (simplified bully algorithm)
+- Among the LB's mock workers (6.6), run a real simplified
+  bully-algorithm election when the current "leader" worker is
+  killed: nodes with higher ID challenge, highest surviving ID wins,
+  shown as a genuine message-passing sequence diagram.
+
+
+8. VISUAL DESIGN REQUIREMENTS (brutalism, black & white)
+---------------------------------------------------------
+See DESIGN_DOC.txt for exact tokens. Summary constraints:
+- Pure black (#000) / white (#fff) / a small set of greys only, plus
+  one reserved accent (red, used ONLY for blocked/error/evicted states).
+- Thick (2–4px) solid black borders on every panel. Hard drop shadows
+  (offset, no blur) — no soft shadows, no gradients, no rounded corners.
+- Monospace type throughout (e.g. JetBrains Mono / IBM Plex Mono) for
+  a "raw system internals" feel.
+- Dense, grid-based layout. Panels feel like terminal/dashboard
+  widgets, not marketing cards.
+- Motion is functional, not decorative: highlight/flash/slide only to
+  represent an actual state change (a bit flipping, a key evicting,
+  a message being acked). No motion for its own sake.
+- Flowcharts, trees, and state diagrams are first-class visual
+  elements, not afterthoughts — every module that has a genuine
+  pipeline, tree, or state-machine shape underneath it (gateway
+  pipeline, sharding ring, any stretch tree/state modules from
+  section 7) must be rendered as that actual shape, with the current
+  live path/node/state highlighted. See DESIGN_DOC.txt's
+  Visualization Catalog for the required diagram type per module.
+
+
+9. SUCCESS CRITERIA
+--------------------
+- Each of the 10 modules is independently runnable/demoable in under
+  2 minutes, backend logic is real and inspectable (not hardcoded
+  responses), and the UI visibly reflects real internal state changes.
+- Bloom Filter module has noticeably more depth/polish/interactions
+  than the others, per the "main focus" requirement.
+- A single npm command starts the whole thing (backend + frontend)
+  locally for a demo.
+- No external broker/cache/auth-provider dependency anywhere.
+
+
+10. DELIVERABLES FOR THIS HANDOFF
+-----------------------------------
+- PRD.txt (this file)
+- DESIGN_DOC.txt — architecture, folder structure, API/event contracts,
+  algorithms detail, visualization catalog, visual design tokens.
+- ANTIGRAVITY_PROMPT.txt — single goal prompt to paste into Antigravity's
+  goal feature to build this autonomously end-to-end.
